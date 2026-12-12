@@ -259,6 +259,81 @@
     origin.add(camera)
     const xr=renderer.xr
     let refresh=0, active=false, calibrated=false, input, elapsed, held, tutorial, lastText
+    // Use the actual drift timer: a gesture alone cannot start a drift in midair.
+    const tipCanvas=document.createElement('canvas')
+    tipCanvas.width=640
+    tipCanvas.height=216
+    const tip=panel(tipCanvas,.47,.159)
+    tip.position.set(.465,-.66,-1.08)
+    tip.rotation.set(-.42,-.38,0,'YXZ')
+    tip.renderOrder=9999
+    const ink=tipCanvas.getContext('2d')
+    const sparks=document.createElement('canvas')
+    sparks.width=sparks.height=512
+    const glowPen=sparks.getContext('2d')
+    glowPen.translate(256,256)
+    glowPen.strokeStyle=glowPen.shadowColor='white'
+    glowPen.shadowBlur=16
+    glowPen.lineCap='round'
+    for(let i=0;i<12;i++){
+      glowPen.rotate(Math.PI/6)
+      glowPen.lineWidth=9
+      glowPen.beginPath()
+      glowPen.arc(0,0,184,0,.38)
+      glowPen.stroke()
+      glowPen.lineWidth=5
+      glowPen.beginPath()
+      glowPen.moveTo(201,0)
+      glowPen.lineTo(i%2?217:235,0)
+      glowPen.stroke()
+    }
+    const flare=panel(sparks,.47,.47)
+    flare.renderOrder=9998
+    flare.material.depthTest=true
+    rig.add(tip,flare)
+    let lastTip=''
+    function drawDrift(){
+      tip.visible=!tutorial && race.phase!=='done'
+      const charge=race.player.drift
+      flare.visible=tip.visible && charge>0
+      if(!tip.visible)return
+      const ready=charge>=.52
+      const color=ready?'#ffdb46':'#45fff1'
+      if(flare.visible){
+        flare.position.copy(wheel.position)
+        flare.rotation.set(wheel.rotation.x,0,Math.sign(race.player.steer)*elapsed*1.8)
+        flare.material.color.set(color)
+        flare.scale.setScalar(1+.035*Math.sin(elapsed*12))
+      }
+      const title=ready?'蓄力完成':charge>0?'漂移中':'转弯漂移'
+      const action=ready?'双拳回位加速':charge>0?'保持转弯蓄力':`双拳同抬或同压 ${cfg.drift} cm`
+      const level=Math.min(12,Math.floor(charge/.52*12))
+      const key=title+action+level
+      if(key===lastTip)return
+      lastTip=key
+      ink.clearRect(0,0,640,216)
+      ink.fillStyle=ready?'#682346':'#2c153ced'
+      ink.strokeStyle=color
+      ink.lineWidth=5
+      ink.beginPath()
+      ink.roundRect(5,5,630,206,52)
+      ink.fill()
+      ink.stroke()
+      ink.textAlign='center'
+      ink.font='900 60px system-ui'
+      ink.fillStyle=color
+      ink.fillText(title,320,81)
+      ink.font='bold 49px system-ui'
+      ink.fillStyle='#fff6e9'
+      ink.fillText(action,320,148,588)
+      if(charge>0){
+        for(let i=0;i<12;i++){
+          ink.fillStyle=i<level?color:'#ffffff45'
+          ink.fillRect(60+i*44,174,36,12)
+        }
+      }
+      tip.material.map.needsUpdate=true
+    }
     function draw(hands,dt) {
       const done=race.phase==='done'
       const count=race.phase==='count'
@@ -270,8 +345,9 @@
       const detail=tutorial || !input.grip ? `左手 ${indicator(hands.left)}     右手 ${indicator(hands.right)}`:''
       animateWheel(tutorial?(step===3?.46:step===1?-.65*Math.sin((elapsed-2)*Math.PI):0):input.steer*cfg.angle*Math.PI/180,
         tutorial?(step===4?1:0):Number(input.brake),
-        tutorial?.208+(cfg.variable && step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:input.drift?-.46:-.527)
+        tutorial?.208+(cfg.variable && step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:-.73)
       if(tutorial && step===3)wheel.position.y+=.1*Math.sin(elapsed*Math.PI)
+      drawDrift()
       board.position.set(0,tutorial?.132:.36,-1.12)
       const key=text+detail
       refresh-=dt
