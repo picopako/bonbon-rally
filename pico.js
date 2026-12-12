@@ -6,11 +6,13 @@
     ['curl','握拳阈值','%',40,90,5,65],
     ['angle','满舵角度','°',20,65,5,55],
     ['dead','转向死区','°',0,12,1,4],
+    ['drift','漂移抬压距离','cm',6,20,1,10],
     ['span','全速拳距','cm',30,65,1,45],
     ['grace','追踪容错','ms',0,200,10,100],
     ['smooth','转向平滑','ms',0,240,10,120]
   ]
   const defaults = Object.fromEntries(fields.map(([key,,,,,,v]) => [key,v]))
+  defaults.variable=false
   const clamp = x => Math.max(0,Math.min(1,x))
   const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z)
   function sample(hand,frame,space) {
@@ -45,8 +47,14 @@
     const target = Math.sign(angle)*clamp((Math.abs(angle)-cfg.dead)/(cfg.angle-cfg.dead))
     const blend = cfg.smooth ? 1-Math.exp(-dt*1000/cfg.smooth) : 1
     const targetSpeed = .2+.8*clamp((span*100-18)/(cfg.span-18))
-    const throttle = prev.grip ? prev.throttle+(targetSpeed-prev.throttle)*blend : targetSpeed
-    return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle}
+    const throttle = !cfg.variable ? 1 : prev.grip ? prev.throttle+(targetSpeed-prev.throttle)*blend : targetSpeed
+    // Rotation changes the height difference. Translation moves the midpoint.
+    const mid=(left.point.y+right.point.y)/2
+    let neutral=prev.neutral??mid
+    const offset=Math.abs(mid-neutral)
+    const drift=offset>=cfg.drift/100*(prev.drift?.45:1) && Math.abs(target)>(prev.drift?.1:.18)
+    if(!drift && Math.abs(target)<.1) neutral+=(mid-neutral)*(1-Math.exp(-dt*2))
+    return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle,neutral,drift}
   }
   if (typeof window === 'undefined') {
     module.exports = {drive,sample,defaults}
@@ -126,7 +134,7 @@
     return (angle,open,size,y)=>{
       wheel.position.set(0,y,-1.08)
       wheel.scale.setScalar(size)
-      wheel.rotation.z=-angle
+      wheel.rotation.set(-Math.PI/7,0,-angle)
       for(const {hand,fingers,side} of hands){
         hand.position.x=side*(1+open*.29)
         fingers.rotation.z=-open*1.12
@@ -143,6 +151,7 @@
     const storage = 'rally.pico.v1'
     try {
       const saved = JSON.parse(localStorage.getItem(storage))
+      cfg.variable=saved?.variable===true
       for(const [key,,,min,max] of fields)
         if(Number.isFinite(saved?.[key]) && saved[key]>=min && saved[key]<=max) cfg[key]=saved[key]
     } catch {}
@@ -164,7 +173,7 @@
       @media(max-width:650px){#picoOpen{font-size:12px;padding:0 .55em}}
     </style>
     <h2>全空间驾驶室</h2>
-    <p>坐稳，面向正前方。双拳水平握住方向盘，左手低左转，右手低右转。拉开提速，靠拢减速，松开任一手刹车。</p>
+    <p>坐稳，面向正前方。双拳水平握住方向盘，左手低左转，右手低右转。默认握拳全油门，松开任一手刹车。转弯时双拳一起上提或下压可漂移，回到原高度结束。</p>
     <section></section>
     <small>视差 100% 使用头显原生眼距。渲染尺寸按推荐宽高缩放。握拳难触发时可调低阈值。转头对准右上角退出按钮，保持 1.5 秒可返回设置。</small>
     <p role="status"></p>
@@ -191,6 +200,16 @@
       const section=dialog.querySelector('section')
       section.replaceChildren()
       for(const [key,title,unit,min,max,step] of fields){
+        if(key==='span'){
+          const toggle=document.createElement('label')
+          toggle.innerHTML='<span>拳距调速</span><input type="checkbox"><output></output>'
+          const check=toggle.querySelector('input')
+          check.checked=cfg.variable
+          toggle.querySelector('output').value=cfg.variable?'开启':'关闭'
+          check.onchange=()=>{cfg.variable=check.checked;save();controls()}
+          section.append(toggle)
+          if(!cfg.variable) continue
+        }
         const row=document.createElement('label')
         row.innerHTML=`${title}<input type="range" min="${min}" max="${max}" step="${step}" value="${cfg[key]}"><output>${cfg[key]}${unit}</output>`
         const slider=row.querySelector('input')
@@ -208,6 +227,16 @@
     }
     restore.onclick=()=>{Object.assign(cfg,defaults);controls();save()}
     controls()
+    const switchButton=document.getElementById('picoSwitch')
+    let supported=!!navigator.xr, pending=false, continuing=false
+    if(navigator.xr?.isSessionSupported){
+      navigator.xr.isSessionSupported('immersive-vr').then(ok=>{
+        supported=ok
+        switchButton.hidden=!ok
+        enter.disabled=!ok || pending
+        if(!ok) status.textContent='此浏览器不支持沉浸显示。'
+      }).catch(()=>{supported=false})
+    }
     if(!navigator.xr) {
       enter.disabled=true
       status.textContent='请在支持 WebXR 的头显浏览器中通过 HTTPS 或 localhost 打开。'
@@ -221,7 +250,7 @@
     ctx.scale(1.5,1.5)
     ctx.translate(-96,0)
     board.renderOrder=10000
-    let animateWheel
+    let animateWheel,wheel
     const sight=new Camera(104,1.3,.06,610)
     sight.userData.xr=true
     rig.add(board)
@@ -233,15 +262,16 @@
     function draw(hands,dt) {
       const done=race.phase==='done'
       const count=race.phase==='count'
-      const step=Math.floor(elapsed/2)%4
-      const hint=['双手握拳，保持半秒起跑','左手低左转，右手低右转','拉开加速，靠拢减速','松开任一手，立即刹车'][step]
+      const step=Math.floor(elapsed/2)%5
+      const hint=[continuing?'双手握拳，保持半秒继续':'双手握拳，保持半秒起跑','左手低左转，右手低右转',cfg.variable?'拉开加速，靠拢减速':'保持握拳，自动全油门','转弯时双拳同抬或同压漂移','松开任一手，立即刹车'][step]
       const indicator=h=>!h?'未追踪':input.grip || h.curl>=cfg.curl/100?'握拳':'松开'
       const text=done?`第 ${race.place} 名 · 松手再握拳重赛`:tutorial?hint:count?String(Math.ceil(race.countdown/.8)):
-        `${Math.round(race.player.v*3.6)} km/h   ·   第 ${race.place} 名   ·   ${input.brake?'刹车':Math.round(input.throttle*100)+'%'}`
+        `${Math.round(race.player.v*3.6)} km/h   ·   第 ${race.place} 名   ·   ${input.brake?'刹车':race.player.drift>0?'漂移':Math.round(input.throttle*100)+'%'}`
       const detail=tutorial || !input.grip ? `左手 ${indicator(hands.left)}     右手 ${indicator(hands.right)}`:''
-      animateWheel(tutorial?(step===1?-.65*Math.sin((elapsed-2)*Math.PI):0):input.steer*cfg.angle*Math.PI/180,
-        tutorial?(step===3?1:0):Number(input.brake),
-        tutorial?.208+(step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:-.527)
+      animateWheel(tutorial?(step===3?.46:step===1?-.65*Math.sin((elapsed-2)*Math.PI):0):input.steer*cfg.angle*Math.PI/180,
+        tutorial?(step===4?1:0):Number(input.brake),
+        tutorial?.208+(cfg.variable && step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:input.drift?-.46:-.527)
+      if(tutorial && step===3)wheel.position.y+=.1*Math.sin(elapsed*Math.PI)
       board.position.set(0,tutorial?.132:.36,-1.12)
       const key=text+detail
       refresh-=dt
@@ -265,9 +295,36 @@
     const exitCanvas=document.createElement('canvas')
     exitCanvas.width=512
     exitCanvas.height=160
-    const exitButton=panel(exitCanvas,.32,.1)
-    exitButton.position.set(.59,.32,-1.02)
-    exitButton.renderOrder=10001
+    const exitButton=new Group()
+    exitButton.position.set(.72,.4,-1.02)
+    exitButton.rotation.set(-.32,-.65,0,'YXZ')
+    const inverse=exitButton.quaternion.clone().invert()
+    const cap=new Group()
+    exitButton.add(cap)
+    const enamel=api.batch(cap,new api.Metal({vertexColors:true,roughness:.2,metalness:.24}))
+    enamel.part(new api.Box(.39,.161,.088,6,.044),'#8c144d',0,-.009,-.054)
+    enamel.part(new api.Box(.386,.155,.068,6,.034),'#ffcf69',0,0,-.032)
+    enamel.part(new api.Box(.374,.142,.066,6,.033),'#ff386c',0,0,-.024)
+    enamel.finish()
+    const face=panel(exitCanvas,.358,.124)
+    face.position.z=.011
+    face.renderOrder=10001
+    cap.add(face)
+    const haze=document.createElement('canvas')
+    haze.width=256
+    haze.height=128
+    const glow=haze.getContext('2d')
+    glow.shadowBlur=22
+    glow.shadowColor='#ff5487'
+    glow.fillStyle='#ff608c'
+    glow.beginPath()
+    glow.roundRect(37,28,182,72,36)
+    glow.fill()
+    const halo=panel(haze,.54,.27)
+    halo.material.depthTest=true
+    halo.position.z=-.06
+    cap.add(halo)
+    let spring=1,velocity=0
     const label=exitCanvas.getContext('2d')
     const cursorCanvas=document.createElement('canvas')
     cursorCanvas.width=cursorCanvas.height=64
@@ -297,12 +354,23 @@
       direction.set(0,0,-1).applyQuaternion(viewer.quaternion).applyQuaternion(origin.quaternion)
       heading=Math.atan2(-direction.x,-direction.z)
       const head=viewer.position.clone().applyQuaternion(origin.quaternion).add(origin.position)
-      const distance=(exitButton.position.z-head.z)/direction.z
-      const x=head.x+direction.x*distance-exitButton.position.x
-      const y=head.y+direction.y*distance-exitButton.position.y
-      const hit=distance>0 && Math.abs(x)<.16 && Math.abs(y)<.055
-      cursor.visible=hit || (distance>0 && Math.abs(x)<.33 && Math.abs(y)<.2)
-      cursor.position.z=cursor.visible?-distance:-1
+        .sub(exitButton.position).applyQuaternion(inverse)
+      direction.applyQuaternion(inverse)
+      const distance=(.012-head.z)/direction.z
+      const x=head.x+direction.x*distance
+      const y=head.y+direction.y*distance
+      const hit=distance>0 && Math.hypot(Math.max(0,Math.abs(x)-.119),y)<.081
+      cursor.visible=hit || (distance>0 && Math.abs(x)<.38 && Math.abs(y)<.23)
+      cursor.position.z=cursor.visible?-distance+.008:-1
+      const goal=hit?1.13:1
+      // Bounded spring steps keep the bounce stable during slow frames.
+      for(let t=dt;t>0;t-=.012){
+        const h=Math.min(.012,t)
+        velocity+=((goal-spring)*340-velocity*18)*h
+        spring+=velocity*h
+      }
+      cap.scale.setScalar(spring)
+      halo.material.opacity=hit?.95:.48
       dwell=hit?dwell+dt:0
       if(dwell>=1.5 && !exiting){
         exiting=true
@@ -313,20 +381,28 @@
       if(value===progress)return
       progress=value
       label.clearRect(0,0,512,160)
-      label.fillStyle=hit?'#b01c55':'#39183eed'
+      const icing=label.createLinearGradient(0,0,0,160)
+      icing.addColorStop(0,hit?'#abfff3':'#ffabc3')
+      icing.addColorStop(.44,hit?'#14887f':'#e03167')
+      icing.addColorStop(1,hit?'#073759':'#760d47')
+      label.fillStyle=icing
       label.beginPath()
       label.roundRect(4,4,504,152,65)
       label.fill()
       label.strokeStyle='#fff3de'
       label.lineWidth=6
       label.stroke()
-      label.font='bold 49px system-ui'
+      label.font='bold 48px system-ui'
+      label.shadowColor='#5a0d46'
+      label.shadowBlur=5
+      label.shadowOffsetY=4
       label.fillStyle='white'
       label.textAlign='center'
       label.fillText(hit?'保持对准 · 退出':'头瞄退出  1.5 秒',256,92)
+      label.shadowBlur=label.shadowOffsetY=0
       label.fillStyle='#55ffe0'
       label.fillRect(64,116,384*clamp(dwell/1.5),12)
-      exitButton.material.map.needsUpdate=true
+      face.material.map.needsUpdate=true
     }
     let rearmed=false
     function update(frame,dt) {
@@ -363,12 +439,22 @@
       if(held>=.5 && (tutorial || (race.phase==='done' && rearmed))){
         tutorial=false
         rearmed=false
-        start()
+        if(continuing){
+          continuing=false
+          resume()
+        }else start()
       }
       if(race.phase!=='done') rearmed=false
       draw(hands,dt)
     }
-    enter.onclick=async()=>{
+    enter.onclick=()=>enterSpace()
+    switchButton.onclick=()=>enterSpace(false,true)
+    async function enterSpace(auto=false,keep=false){
+      if(active || pending)return
+      if(!supported && auto)return start()
+      pending=true
+      if(keep)pause()
+      continuing=keep
       enter.disabled=true
       let session
       try {
@@ -377,7 +463,7 @@
         xr.enabled=true
         xr.setReferenceSpaceType('local')
         xr.setFramebufferScaleFactor(cfg.resolution/100)
-        reset()
+        if(!keep)reset()
         elapsed=held=dwell=0
         exiting=false
         tutorial=true
@@ -385,7 +471,8 @@
         input=drive(null,null,{},0,cfg)
         if(!animateWheel){
           animateWheel=cockpit(api)
-          rig.add(animateWheel(0,0,.2,-.25))
+          wheel=animateWheel(0,0,.2,-.25)
+          rig.add(wheel)
         }
         scene.add(rig)
         renderer.shadowMap.enabled=false
@@ -393,6 +480,7 @@
         active=true
         session.addEventListener('end',()=>{
           active=false
+          continuing=false
           scene.remove(rig)
           renderer.shadowMap.enabled=true
           surface.material.uniforms.shine.value=1
@@ -406,10 +494,18 @@
         dialog.close()
       } catch(error) {
         await session?.end().catch(()=>{})
+        continuing=false
+        if(auto)return start()
+        if(keep){
+          resume()
+          open.click()
+        }
         status.textContent='无法进入全空间，请检查沉浸与手部追踪授权。'+error.name
-      } finally {enter.disabled=false}
+      } finally {pending=false;enter.disabled=!supported}
     }
     return {
+      begin:()=>enterSpace(true),
+      get waiting(){return continuing},
       get active(){return active},
       get input(){return active?input:null},
       update,
