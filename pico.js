@@ -1,15 +1,15 @@
 // The host game bundles Three.js privately. index.html supplies its constructors.
 (() => {
   const fields = [
-    ['stereo','双目视差','%',0,130,5,100],
-    ['resolution','单眼渲染尺寸','%',50,130,10,100],
-    ['curl','握拳阈值','%',40,90,5,65],
-    ['angle','满舵角度','°',20,65,5,55],
-    ['dead','转向死区','°',0,12,1,4],
-    ['drift','漂移抬压距离','cm',6,20,1,10],
-    ['span','全速拳距','cm',30,65,1,45],
-    ['grace','追踪容错','ms',0,200,10,100],
-    ['smooth','转向平滑','ms',0,240,10,120]
+    ['stereo','stereo','%',0,130,5,100],
+    ['resolution','resolution','%',50,130,10,100],
+    ['curl','curl','%',40,90,5,65],
+    ['angle','angle','°',20,65,5,55],
+    ['dead','dead','°',0,12,1,4],
+    ['drift','driftDistance','cm',6,20,1,10],
+    ['span','span','cm',30,65,1,45],
+    ['grace','grace','ms',0,200,10,100],
+    ['smooth','smooth','ms',0,240,10,120]
   ]
   const defaults = Object.fromEntries(fields.map(([key,,,,,,v]) => [key,v]))
   defaults.variable=false
@@ -57,9 +57,9 @@
     return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle,neutral,drift}
   }
   const presets={
-    quality:{title:'画质优先',near:52,range:1.25,foveation:.35,minScale:.95,help:'更远处保留原模型，优先保持清晰度。'},
-    balanced:{title:'均衡',near:24,range:1,foveation:.7,minScale:.8,help:'保留近景细节，远景使用简化模型。'},
-    performance:{title:'性能优先',near:10,range:.72,foveation:.85,minScale:.75,help:'更早简化远景，缩短装饰物绘制距离。'}
+    quality:{title:'quality',near:52,range:1.25,foveation:.35,minScale:.95,help:'qualityHelp'},
+    balanced:{title:'balanced',near:24,range:1,foveation:.7,minScale:.8,help:'balancedHelp'},
+    performance:{title:'performance',near:10,range:.72,foveation:.85,minScale:.75,help:'performanceHelp'}
   }
   defaults.preset='balanced'
 
@@ -314,6 +314,7 @@
 
   window.installPico = api => {
     const {renderer,scene,race,Group,Camera,panel,start,reset,resume,pause,unlock,surface} = api
+    const tr=window.rallyText
     const cfg = {...defaults}
     const storage = 'rally.pico.v1'
     try {
@@ -330,7 +331,15 @@
       #picoSetup{box-sizing:border-box;width:min(94vw,560px);max-height:92dvh;padding:22px;border:3px solid #fff6e1;border-radius:28px;background:#301738;color:#fff8ee;font:600 16px/1.45 system-ui;overflow:auto;user-select:none}
       #picoSetup::backdrop{background:#23132cb5;backdrop-filter:blur(6px)}
       #picoSetup h2{font-size:23px;margin:0;color:#ffdc58}
-      #picoSetup label{display:grid;grid-template-columns:7em 1fr 4em;gap:10px;align-items:center;margin:10px 0}
+      #picoSetup label{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(60px,1fr) 4em;gap:10px;align-items:center;margin:10px 0}
+      #picoSetup,#picoSetup *{touch-action:pan-y}
+      #picoSetup select{grid-column:2/-1;border:1px solid #c996c3;color:#fff8ee;background:#49284e;padding:9px;border-radius:14px;font:inherit}
+      #picoSetup .modes button{white-space:normal;overflow-wrap:anywhere}
+      @media(max-width:480px){
+        #picoSetup{padding:16px;font-size:14px}
+        #picoSetup .modes button,#picoSetup footer button{font-size:13px;padding:8px 4px}
+        #picoSetup footer{bottom:-16px}
+      }
       #picoSetup input{width:100%;margin:0;accent-color:#39dfc0;touch-action:pan-y}
       #picoSetup output{text-align:right;color:#60f6d6}
       #picoSetup .modes{display:flex;gap:6px;background:#1e102a;padding:5px;border-radius:24px}
@@ -342,19 +351,28 @@
       #picoSetup #enterVR{flex:1;background:#ffdb5b}
       #picoSetup small{display:block;color:#fcbcd3}
       #picoSetup p{margin:10px 0}
+      @media(max-width:420px){
+        #picoSetup .modes{flex-wrap:wrap;border-radius:18px}
+        #picoSetup .modes button{flex:1 1 100%;padding:7px}
+        #picoSetup footer{bottom:-16px}
+      }
       @media(max-width:650px){#picoOpen{font-size:12px;padding:0 .55em}}
     </style>
-    <h2>全空间驾驶室</h2>
-    <p>坐稳，面向正前方。双拳水平握住方向盘，左手低左转，右手低右转。默认握拳全油门，松开任一手刹车。转弯时双拳一起上提或下压可漂移，回到原高度结束。</p>
+    <h2 data-text="cockpit"></h2>
+    <label><span data-text="language"></span><select id="settingsLanguage"></select></label>
+    <p data-text="intro"></p>
     <section></section>
-    <small>视差 100% 使用头显原生眼距。渲染尺寸按推荐宽高缩放。握拳难触发时可调低阈值。转头对准右上角退出按钮，保持 1.5 秒可返回设置。</small>
+    <small data-text="notes"></small>
     <p id="lastRaceStats"></p>
     <p role="status"></p>
-    <footer><button>返回</button><button>恢复默认</button><button id="enterVR">全空间新比赛</button></footer>`
+    <footer><button data-text="back"></button><button data-text="reset"></button><button id="enterVR" data-text="enter"></button></footer>`
     document.body.append(dialog)
     const open = document.createElement('button')
     open.id='picoOpen'
-    open.textContent='全空间 · 设置'
+    open.dataset.text='settings'
+    open.textContent=tr('settings')
+    window.rallyLanguage.localize(dialog)
+    window.rallyLanguage.selector(dialog.querySelector('#settingsLanguage'))
     document.querySelector('nav').prepend(open)
     let resumeOnClose=false
     open.onclick=()=>{
@@ -368,21 +386,33 @@
     }
     const [back,restore,enter] = dialog.querySelectorAll('button')
     const status = dialog.querySelector('[role=status]')
+    function message(key,detail=''){
+      status.dataset.key=key
+      status.dataset.detail=detail
+      status.textContent=tr(key)+detail
+    }
+    window.addEventListener('rallylanguage',()=>{
+      controls()
+      if(status.dataset.key)message(status.dataset.key,status.dataset.detail)
+      if(previousStats)renderStats()
+      progress=-1
+      lastTip=lastText=''
+    })
     back.onclick=()=>dialog.close()
     function controls(){
       const section=dialog.querySelector('section')
-      section.innerHTML='<div class="modes" role="group" aria-label="全空间画质"></div><small class="modeHelp"></small>'
+      section.innerHTML='<div class="modes" role="group" data-label="graphics"></div><small class="modeHelp"></small>'
       const modes=section.querySelector('.modes')
       const help=section.querySelector('.modeHelp')
       for(const [id,profile] of Object.entries(presets)){
         const button=document.createElement('button')
-        button.textContent=profile.title
+        button.textContent=tr(profile.title)
         button.setAttribute('aria-pressed',String(cfg.preset===id))
-        if(cfg.preset===id)help.textContent=profile.help
+        if(cfg.preset===id)help.textContent=tr(profile.help)
         button.onclick=()=>{
           cfg.preset=id
           for(const option of modes.children)option.setAttribute('aria-pressed',String(button===option))
-          help.textContent=profile.help
+          help.textContent=tr(profile.help)
           save()
         }
         modes.append(button)
@@ -390,16 +420,16 @@
       for(const [key,title,unit,min,max,step] of fields){
         if(key==='span'){
           const toggle=document.createElement('label')
-          toggle.innerHTML='<span>拳距调速</span><input type="checkbox"><output></output>'
+          toggle.innerHTML='<span data-text="variable"></span><input type="checkbox"><output></output>'
           const check=toggle.querySelector('input')
           check.checked=cfg.variable
-          toggle.querySelector('output').value=cfg.variable?'开启':'关闭'
+          toggle.querySelector('output').value=tr(cfg.variable?'on':'off')
           check.onchange=()=>{cfg.variable=check.checked;save();controls()}
           section.append(toggle)
           if(!cfg.variable) continue
         }
         const row=document.createElement('label')
-        row.innerHTML=`${title}<input type="range" min="${min}" max="${max}" step="${step}" value="${cfg[key]}"><output>${cfg[key]}${unit}</output>`
+        row.innerHTML=`${tr(title)}<input type="range" min="${min}" max="${max}" step="${step}" value="${cfg[key]}"><output>${cfg[key]}${unit}</output>`
         const slider=row.querySelector('input')
         slider.oninput=()=>{
           cfg[key]=slider.valueAsNumber
@@ -408,10 +438,11 @@
         }
         section.append(row)
       }
+      window.rallyLanguage.localize(section)
     }
     function save(){
       try {localStorage.setItem(storage,JSON.stringify(cfg))}
-      catch { status.textContent='浏览器无法保存设置，本次仍可使用。' }
+      catch { message('storage') }
     }
     restore.onclick=()=>{Object.assign(cfg,defaults);controls();save()}
     controls()
@@ -422,12 +453,12 @@
         supported=ok
         switchButton.hidden=!ok
         enter.disabled=!ok || pending
-        if(!ok) status.textContent='此浏览器不支持沉浸显示。'
+        if(!ok) message('unsupported')
       }).catch(()=>{supported=false})
     }
     if(!navigator.xr) {
       enter.disabled=true
-      status.textContent='请在支持 WebXR 的头显浏览器中通过 HTTPS 或 localhost 打开。'
+      message('secure')
     }
     const rig=new Group(), camera=new Camera(60,1,.06,610)
     const canvas=document.createElement('canvas')
@@ -493,8 +524,8 @@
         flare.material.color.set(color)
         flare.scale.setScalar(1+.035*Math.sin(elapsed*12))
       }
-      const title=ready?'蓄力完成':charge>0?'漂移中':'转弯漂移'
-      const action=ready?'双拳回位加速':charge>0?'保持转弯蓄力':`双拳同抬或同压 ${cfg.drift} cm`
+      const title=ready?tr('charged'):charge>0?tr('drifting'):tr('corner')
+      const action=ready?tr('center'):charge>0?tr('hold'):tr('raise',cfg.drift)
       const level=Math.min(12,Math.floor(charge/.52*12))
       const key=title+action+level
       if(key===lastTip)return
@@ -510,7 +541,7 @@
       ink.textAlign='center'
       ink.font='900 60px system-ui'
       ink.fillStyle=color
-      ink.fillText(title,320,81)
+      ink.fillText(title,320,81,570)
       ink.font='bold 49px system-ui'
       ink.fillStyle='#fff6e9'
       ink.fillText(action,320,148,588)
@@ -526,11 +557,11 @@
       const done=race.phase==='done'
       const count=race.phase==='count'
       const step=Math.floor(elapsed/2)%5
-      const hint=[continuing?'双手握拳，保持半秒继续':'双手握拳，保持半秒起跑','左手低左转，右手低右转',cfg.variable?'拉开加速，靠拢减速':'保持握拳，自动全油门','转弯时双拳同抬或同压漂移','松开任一手，立即刹车'][step]
-      const indicator=h=>!h?'未追踪':input.grip || h.curl>=cfg.curl/100?'握拳':'松开'
-      const text=done?`第 ${race.place} 名 · 松手再握拳重赛`:tutorial?hint:count?String(Math.ceil(race.countdown/.8)):
-        `${Math.round(race.player.v*3.6)} km/h   ·   第 ${race.place} 名   ·   ${input.brake?'刹车':race.player.drift>0?'漂移':Math.round(input.throttle*100)+'%'}`
-      const detail=tutorial || !input.grip ? `左手 ${indicator(hands.left)}     右手 ${indicator(hands.right)}`:''
+      const hint=tutorial && tr([continuing?'gripResume':'gripStart','tilt',cfg.variable?'spread':'gas','driftTip','openHand'][step])
+      const indicator=h=>!h?tr('lost'):input.grip || h.curl>=cfg.curl/100?tr('grip'):tr('open')
+      const text=done?tr('replay',race.place):tutorial?hint:count?String(Math.ceil(race.countdown/.8)):
+        `${Math.round(race.player.v*3.6)} km/h   ·   ${tr('place',race.place)}   ·   ${input.brake?tr('brake'):race.player.drift>0?tr('drift'):Math.round(input.throttle*100)+'%'}`
+      const detail=tutorial || !input.grip ? tr('hands',indicator(hands.left),indicator(hands.right)):''
       animateWheel(tutorial?(step===3?.46:step===1?-.65*Math.sin((elapsed-2)*Math.PI):0):input.steer*cfg.angle*Math.PI/180,
         tutorial?(step===4?1:0):Number(input.brake),
         tutorial?.208+(cfg.variable && step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:-.73)
@@ -550,10 +581,10 @@
       ctx.textAlign='center'
       ctx.font='bold 34px system-ui'
       ctx.fillStyle='#ffdf66'
-      ctx.fillText(text,480,56)
+      ctx.fillText(text,480,56,640)
       ctx.font='bold 24px system-ui'
       ctx.fillStyle='#9efee9'
-      ctx.fillText(detail,480,96)
+      ctx.fillText(detail,480,96,625)
       board.material.map.needsUpdate=true
     }
     const exitCanvas=document.createElement('canvas')
@@ -662,7 +693,7 @@
       label.shadowOffsetY=4
       label.fillStyle='white'
       label.textAlign='center'
-      label.fillText(hit?'保持对准 · 退出':'头瞄退出  1.5 秒',256,92)
+      label.fillText(hit?tr('aim'):tr('exit'),256,92,442)
       label.shadowBlur=label.shadowOffsetY=0
       label.fillStyle='#55ffe0'
       label.fillRect(64,116,384*clamp(dwell/1.5),12)
@@ -672,12 +703,17 @@
     // Keep only aggregate timings in memory. Exclude tutorials and system overlays.
     const histogram=new Uint32Array(501)
     let samples,totalMs,lastFrame
+    let previousStats
+    function renderStats(){
+      const [mode,avg,p95]=previousStats
+      dialog.querySelector('#lastRaceStats').textContent=tr('stats',tr(mode),avg,p95)
+    }
     function showStats(){
       if(samples<60)return
       let count=0,p95=0
       while(p95<histogram.length-1 && (count+=histogram[p95])<samples*.95)p95++
-      dialog.querySelector('#lastRaceStats').textContent=
-        `上次比赛（${profile.title}）平均 ${(1000*samples/totalMs).toFixed(1)} FPS，95% 的帧间隔在 ${p95===500?'500+':p95} 毫秒内。`
+      previousStats=[profile.title,(1000*samples/totalMs).toFixed(1),p95===500?'500+':p95]
+      renderStats()
     }
     let budget,previousTime,viewportScale=1
     function beforeViews(time,session,views){
@@ -815,7 +851,7 @@
           resume()
           open.click()
         }
-        status.textContent='无法进入全空间，请检查沉浸与手部追踪授权。'+error.name
+        message('denied', ' '+error.name)
       } finally {pending=false;enter.disabled=!supported}
     }
     return {
