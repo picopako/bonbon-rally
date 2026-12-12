@@ -67,12 +67,11 @@ h1{margin:0 0 .5em;font-weight:1000;font-size:1.74em;color:var(--berry);letter-s
 #actions .primary{font-size:1.08em;width:100%}
 #touch{display:flex;align-items:center;justify-content:center;position:absolute;
   bottom:max(4vmin,env(safe-area-inset-bottom));left:50%;transform:translateX(-50%);
-  width:min(96vw,clamp(520px,60vw,1000px));gap:clamp(6px,2vmin,24px)}
+  width:max-content;gap:clamp(6px,1.5vmin,14px)}
 #touch button{flex:none;height:clamp(48px,12vmin,90px);width:clamp(48px,12vmin,90px);
   font-size:clamp(14px,3.1vmin,22px);opacity:.92;touch-action:none}
 #touch #picoSwitch{width:auto;padding:0 .68em;border-radius:3em;background:#573583;color:white}
 #touch .hot{background:#ff215e;color:white;box-shadow:var(--pop),inset 0 -.15em #be0f49}
-#left{margin-right:auto}#right{margin-left:auto}
 #right svg{transform:rotate(90deg) translateY(.15em)}#left svg{transform:rotate(-90deg) translateY(.15em)}
 @media (max-width:940px),(max-aspect-ratio:3/2){
   #hud.manual #map,#hud.manual #speedBox{bottom:calc(8vmin + clamp(48px,12vmin,90px))}
