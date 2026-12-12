@@ -1,0 +1,430 @@
+// The host game bundles Three.js privately. index.html supplies its constructors.
+(() => {
+  const fields = [
+    ['stereo','双目视差','%',0,130,5,100],
+    ['resolution','单眼渲染尺寸','%',50,130,10,100],
+    ['curl','握拳阈值','%',40,90,5,60],
+    ['angle','满舵角度','°',20,65,5,40],
+    ['dead','转向死区','°',0,12,1,4],
+    ['span','全速拳距','cm',30,65,1,45],
+    ['grace','追踪容错','ms',0,200,10,100],
+    ['smooth','转向平滑','ms',0,240,10,80]
+  ]
+  const defaults = Object.fromEntries(fields.map(([key,,,,,,v]) => [key,v]))
+  const clamp = x => Math.max(0,Math.min(1,x))
+  const distance = (a,b) => Math.hypot(a.x-b.x,a.y-b.y,a.z-b.z)
+  function sample(hand,frame,space) {
+    const joint = name => {
+      const j = hand.get(name)
+      return j && frame.getJointPose(j,space)?.transform.position
+    }
+    const wrist = joint('wrist'), center = joint('middle-finger-metacarpal')
+    if (!wrist || !center) return
+    const curls=[]
+    for (const finger of ['index','middle','ring','pinky']) {
+      const base = joint(finger+'-finger-phalanx-proximal')
+      const tip = joint(finger+'-finger-tip')
+      if (!base || !tip) continue
+      // Normalize by palm length so different hand sizes use the same threshold.
+      curls.push(clamp((1.68-distance(tip,wrist)/Math.max(.025,distance(base,wrist)))/1.05))
+    }
+    if(curls.length<3)return
+    curls.sort((a,b)=>a-b)
+    return {point:center,curl:(curls[1]+curls[curls.length-2])/2}
+  }
+
+  function drive(left,right,prev,dt,cfg) {
+    const threshold = cfg.curl/100 - (prev.grip ? .1 : 0)
+    if((!left || !right) && prev.grip && (prev.lost||0)+dt<=cfg.grace/1000 &&
+      (!left || left.curl>=threshold) && (!right || right.curl>=threshold))
+      return {...prev,lost:(prev.lost||0)+dt}
+    const span = left && right ? distance(left.point,right.point) : 0
+    if (span < .12 || span > .85 || left.curl < threshold || right.curl < threshold)
+      return {grip:false,brake:true,steer:0,throttle:0}
+    const angle = Math.asin((left.point.y-right.point.y)/span)*180/Math.PI
+    const target = Math.sign(angle)*clamp((Math.abs(angle)-cfg.dead)/(cfg.angle-cfg.dead))
+    const blend = cfg.smooth ? 1-Math.exp(-dt*1000/cfg.smooth) : 1
+    const targetSpeed = .2+.8*clamp((span*100-18)/(cfg.span-18))
+    const throttle = prev.grip ? prev.throttle+(targetSpeed-prev.throttle)*blend : targetSpeed
+    return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle}
+  }
+  if (typeof window === 'undefined') {
+    module.exports = {drive,sample,defaults}
+    return
+  }
+
+  // Batch the solid parts by finish so trim and stitches share draw calls.
+  function cockpit({Group,Metal,Basic,Sphere,Ring,Box,batch}) {
+    const wheel=new Group()
+    function parts(parent,material){
+      const b=batch(parent,material)
+      return {
+        ball:(color,x,y,z,w,h,d,angle=0)=>b.part(new Sphere(1,20,12).scale(w,h,d),color,x,y,z,0,0,angle),
+        bar:(color,x,y,z,w,h,d,angle=0)=>b.part(new Box(w,h,d,3,Math.min(w,h,d)*.45),color,x,y,z,0,0,angle),
+        rim:(color,r,t,z,angle=0,length=Math.PI*2)=>b.part(new Ring(r,t,16,Math.ceil(112*length/(Math.PI*2)),length),color,0,0,z,0,0,angle-length/2),
+        finish:b.finish
+      }
+    }
+    const paint=new Metal({vertexColors:true,roughness:.23,metalness:.24})
+    const leather=new Metal({vertexColors:true,roughness:.58})
+    const light=new Basic({vertexColors:true})
+    const cherry='#f32156', vanilla='#fff1d2', gold='#ffb533', plum='#451637'
+    const shell=parts(wheel,paint), grips=parts(wheel,leather), leds=parts(wheel,light)
+    shell.rim(cherry,1,.137,0)
+    shell.rim(vanilla,.934,.028,.121)
+    shell.rim(gold,1.113,.019,.073)
+    for(const side of [-1,1]){
+      const a=side===1?0:Math.PI
+      grips.rim(plum,1,.151,0,a,1.16)
+      for(const end of [-1,1]){
+        shell.rim(gold,1,.157,0,a+end*.59,.065)
+        shell.rim(vanilla,1,.15,0,a+end*.67,.072)
+      }
+      shell.bar(plum,.59*side,.035,0,.84,.31,.17,side*.12)
+      shell.bar(cherry,.59*side,.06,.09,.78,.21,.09,side*.12)
+      shell.ball(gold,.62*side,.06,.151,.092,.092,.04)
+      leds.ball('#fff7bd',.62*side,.06,.184,.052,.052,.015)
+      for(let j=0;j<8;j++) {
+        const a=.8+j*.071
+        shell.ball(vanilla,side*Math.cos(a),Math.sin(a),.138,.018,.029,.01,a*side)
+      }
+    }
+    shell.bar(plum,0,-.6,0,.36,.83,.17)
+    shell.bar(gold,0,-.6,.09,.23,.75,.08)
+    shell.bar(cherry,0,-.6,.13,.11,.6,.05)
+    shell.ball(plum,0,0,.08,.46,.46,.18)
+    shell.rim(gold,.384,.042,.198)
+    shell.ball(vanilla,0,0,.187,.36,.36,.091)
+    for(const side of [-1,1]){
+      shell.bar('#229975',side*.055,.062,.284,.027,.225,.022,side*.51)
+      shell.ball(cherry,side*.109,-.077,.278,.112,.113,.062)
+      leds.ball('#ffe9e2',side*.11-.035,-.04,.335,.025,.026,.01)
+    }
+    shell.ball('#3ddb94',.091,.17,.282,.104,.046,.029,.36)
+    shell.rim(plum,1,.151,0,Math.PI/2,.31)
+    leds.rim('#79fff3',1,.156,0,Math.PI/2,.18)
+    shell.finish()
+    grips.finish()
+    leds.finish()
+    const hands=[-1,1].map(side=>{
+      const hand=new Group(), fingers=new Group()
+      wheel.add(hand)
+      hand.add(fingers)
+      const glove=parts(hand,leather), knuckles=parts(fingers,leather)
+      glove.bar(cherry,.045,-.34,-.04,.39,.36,.29,.12)
+      glove.bar('#42e6cd',.035,-.246,.02,.46,.139,.35,.12)
+      glove.ball('#fff5e8',.05,-.008,.071,.222,.26,.174)
+      glove.ball('#fff8ed',-.132,-.015,.219,.092,.166,.087,-.55)
+      for(let i=0;i<4;i++){
+        knuckles.ball('#fffbf0',-.023+i*.018,.172-i*.092,.184,.183-i*.009,.069,.087,.13)
+      }
+      glove.finish()
+      knuckles.finish()
+      hand.scale.x=side
+      return {hand,fingers,side}
+    })
+    return (angle,open,size,y)=>{
+      wheel.position.set(0,y,-1.08)
+      wheel.scale.setScalar(size)
+      wheel.rotation.z=-angle
+      for(const {hand,fingers,side} of hands){
+        hand.position.x=side*(1+open*.29)
+        fingers.rotation.z=-open*1.12
+        fingers.position.y=open*.16
+        hand.rotation.z=side*open*.22
+      }
+      return wheel
+    }
+  }
+
+  window.installPico = api => {
+    const {renderer,scene,race,Group,Camera,panel,start,reset,resume,pause,unlock,surface} = api
+    const cfg = {...defaults}
+    const storage = 'rally.pico.v1'
+    try {
+      const saved = JSON.parse(localStorage.getItem(storage))
+      for(const [key,,,min,max] of fields)
+        if(Number.isFinite(saved?.[key]) && saved[key]>=min && saved[key]<=max) cfg[key]=saved[key]
+    } catch {}
+    const dialog = document.createElement('dialog')
+    dialog.id='picoSetup'
+    dialog.innerHTML=`<style>
+      #picoOpen{height:2.65em;padding:0 1em;border-radius:2em;background:#35204a;color:white;border:3px solid white}
+      #picoSetup{box-sizing:border-box;width:min(94vw,560px);max-height:92dvh;padding:22px;border:3px solid #fff6e1;border-radius:28px;background:#301738;color:#fff8ee;font:600 16px/1.45 system-ui;overflow:auto;user-select:none}
+      #picoSetup::backdrop{background:#23132cb5;backdrop-filter:blur(6px)}
+      #picoSetup h2{font-size:23px;margin:0;color:#ffdc58}
+      #picoSetup label{display:grid;grid-template-columns:7em 1fr 4em;gap:10px;align-items:center;margin:10px 0}
+      #picoSetup input{width:100%;margin:0;accent-color:#39dfc0;touch-action:pan-y}
+      #picoSetup output{text-align:right;color:#60f6d6}
+      #picoSetup footer{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+      #picoSetup button{font:700 16px system-ui;padding:10px 16px;border:0;border-radius:24px;color:#301738;background:#fff4df}
+      #picoSetup #enterVR{flex:1;background:#ffdb5b}
+      #picoSetup small{display:block;color:#fcbcd3}
+      #picoSetup p{margin:10px 0}
+      @media(max-width:650px){#picoOpen{font-size:12px;padding:0 .55em}}
+    </style>
+    <h2>全空间驾驶室</h2>
+    <p>坐稳，面向正前方。双拳水平握住方向盘，左手低左转，右手低右转。拉开提速，靠拢减速，松开任一手刹车。</p>
+    <section></section>
+    <small>视差 100% 使用头显原生眼距。渲染尺寸按推荐宽高缩放。握拳难触发时可调低阈值。转头对准右上角退出按钮，保持 1.5 秒可返回设置。</small>
+    <p role="status"></p>
+    <footer><button>返回</button><button>恢复默认</button><button id="enterVR">全空间新比赛</button></footer>`
+    document.body.append(dialog)
+    const open = document.createElement('button')
+    open.id='picoOpen'
+    open.textContent='全空间 · 设置'
+    document.querySelector('nav').prepend(open)
+    let resumeOnClose=false
+    open.onclick=()=>{
+      resumeOnClose=!race.paused && ['count','running'].includes(race.phase)
+      if(resumeOnClose) pause()
+      dialog.showModal()
+    }
+    dialog.onclose=()=>{
+      if(resumeOnClose && !active) resume()
+      resumeOnClose=false
+    }
+    const [back,restore,enter] = dialog.querySelectorAll('button')
+    const status = dialog.querySelector('[role=status]')
+    back.onclick=()=>dialog.close()
+    function controls(){
+      const section=dialog.querySelector('section')
+      section.replaceChildren()
+      for(const [key,title,unit,min,max,step] of fields){
+        const row=document.createElement('label')
+        row.innerHTML=`${title}<input type="range" min="${min}" max="${max}" step="${step}" value="${cfg[key]}"><output>${cfg[key]}${unit}</output>`
+        const slider=row.querySelector('input')
+        slider.oninput=()=>{
+          cfg[key]=slider.valueAsNumber
+          row.querySelector('output').value=cfg[key]+unit
+          save()
+        }
+        section.append(row)
+      }
+    }
+    function save(){
+      try {localStorage.setItem(storage,JSON.stringify(cfg))}
+      catch { status.textContent='浏览器无法保存设置，本次仍可使用。' }
+    }
+    restore.onclick=()=>{Object.assign(cfg,defaults);controls();save()}
+    controls()
+    if(!navigator.xr) {
+      enter.disabled=true
+      status.textContent='请在支持 WebXR 的头显浏览器中通过 HTTPS 或 localhost 打开。'
+    }
+    const rig=new Group(), camera=new Camera(60,1,.06,610)
+    const canvas=document.createElement('canvas')
+    canvas.width=1152
+    canvas.height=192
+    const ctx=canvas.getContext('2d')
+    const board=panel(canvas,.99,.165)
+    ctx.scale(1.5,1.5)
+    ctx.translate(-96,0)
+    board.renderOrder=10000
+    let animateWheel
+    const sight=new Camera(104,1.3,.06,610)
+    sight.userData.xr=true
+    rig.add(board)
+    const origin=new Group()
+    rig.add(origin)
+    origin.add(camera)
+    const xr=renderer.xr
+    let refresh=0, active=false, calibrated=false, input, elapsed, held, tutorial, lastText
+    function draw(hands,dt) {
+      const done=race.phase==='done'
+      const count=race.phase==='count'
+      const step=Math.floor(elapsed/2)%4
+      const hint=['双手握拳，保持半秒起跑','左手低左转，右手低右转','拉开加速，靠拢减速','松开任一手，立即刹车'][step]
+      const indicator=h=>!h?'未追踪':input.grip || h.curl>=cfg.curl/100?'握拳':'松开'
+      const text=done?`第 ${race.place} 名 · 松手再握拳重赛`:tutorial?hint:count?String(Math.ceil(race.countdown/.8)):
+        `${Math.round(race.player.v*3.6)} km/h   ·   第 ${race.place} 名   ·   ${input.brake?'刹车':Math.round(input.throttle*100)+'%'}`
+      const detail=tutorial || !input.grip ? `左手 ${indicator(hands.left)}     右手 ${indicator(hands.right)}`:''
+      animateWheel(tutorial?(step===1?-.65*Math.sin((elapsed-2)*Math.PI):0):input.steer*cfg.angle*Math.PI/180,
+        tutorial?(step===3?1:0):Number(input.brake),
+        tutorial?.208+(step===2?.036*Math.sin(elapsed*4):0):.132,tutorial?-.235:-.527)
+      board.position.set(0,tutorial?.132:.36,-1.12)
+      const key=text+detail
+      refresh-=dt
+      if(key===lastText || refresh>0)return
+      refresh=.08
+      lastText=key
+      ctx.clearRect(96,0,768,128)
+      ctx.fillStyle='#301738ed'
+      ctx.beginPath()
+      ctx.roundRect(135,10,690,detail?108:68,32)
+      ctx.fill()
+      ctx.textAlign='center'
+      ctx.font='bold 34px system-ui'
+      ctx.fillStyle='#ffdf66'
+      ctx.fillText(text,480,56)
+      ctx.font='bold 24px system-ui'
+      ctx.fillStyle='#9efee9'
+      ctx.fillText(detail,480,96)
+      board.material.map.needsUpdate=true
+    }
+    const exitCanvas=document.createElement('canvas')
+    exitCanvas.width=512
+    exitCanvas.height=160
+    const exitButton=panel(exitCanvas,.32,.1)
+    exitButton.position.set(.59,.32,-1.02)
+    exitButton.renderOrder=10001
+    const label=exitCanvas.getContext('2d')
+    const cursorCanvas=document.createElement('canvas')
+    cursorCanvas.width=cursorCanvas.height=64
+    const pen=cursorCanvas.getContext('2d')
+    pen.beginPath()
+    pen.arc(32,32,18,0,Math.PI*2)
+    pen.fillStyle='white'
+    pen.fill()
+    pen.lineWidth=6
+    pen.strokeStyle='#422141'
+    pen.stroke()
+    const cursor=panel(cursorCanvas,.018,.018)
+    cursor.renderOrder=10002
+    const viewer=new Group()
+    origin.add(viewer)
+    viewer.add(cursor)
+    rig.add(exitButton)
+    const direction=viewer.position.clone()
+    let heading=0,dwell=0,progress=-1,exiting=false
+    function aim(pose,dt,session){
+      if(!pose || session.visibilityState!=='visible'){
+        dwell=0
+        return
+      }
+      viewer.position.copy(pose.transform.position)
+      viewer.quaternion.copy(pose.transform.orientation)
+      direction.set(0,0,-1).applyQuaternion(viewer.quaternion).applyQuaternion(origin.quaternion)
+      heading=Math.atan2(-direction.x,-direction.z)
+      const head=viewer.position.clone().applyQuaternion(origin.quaternion).add(origin.position)
+      const distance=(exitButton.position.z-head.z)/direction.z
+      const x=head.x+direction.x*distance-exitButton.position.x
+      const y=head.y+direction.y*distance-exitButton.position.y
+      const hit=distance>0 && Math.abs(x)<.16 && Math.abs(y)<.055
+      cursor.visible=hit || (distance>0 && Math.abs(x)<.33 && Math.abs(y)<.2)
+      cursor.position.z=cursor.visible?-distance:-1
+      dwell=hit?dwell+dt:0
+      if(dwell>=1.5 && !exiting){
+        exiting=true
+        // Let Three.js finish submitting this frame before tearing down its XR layer.
+        queueMicrotask(()=>session.end().catch(()=>{exiting=false;dwell=0}))
+      }
+      const value=Math.floor(dwell*20)
+      if(value===progress)return
+      progress=value
+      label.clearRect(0,0,512,160)
+      label.fillStyle=hit?'#b01c55':'#39183eed'
+      label.beginPath()
+      label.roundRect(4,4,504,152,65)
+      label.fill()
+      label.strokeStyle='#fff3de'
+      label.lineWidth=6
+      label.stroke()
+      label.font='bold 49px system-ui'
+      label.fillStyle='white'
+      label.textAlign='center'
+      label.fillText(hit?'保持对准 · 退出':'头瞄退出  1.5 秒',256,92)
+      label.fillStyle='#55ffe0'
+      label.fillRect(64,116,384*clamp(dwell/1.5),12)
+      exitButton.material.map.needsUpdate=true
+    }
+    let rearmed=false
+    function update(frame,dt) {
+      const space=xr.getReferenceSpace()
+      const pose=frame.getViewerPose(space)
+      if(!calibrated && pose){
+        const {position:p,orientation:q}=pose.transform
+        origin.quaternion.copy(q)
+        origin.rotation.order='YXZ'
+        origin.rotation.set(0,-origin.rotation.y,0)
+        origin.position.copy(p).negate().applyQuaternion(origin.quaternion)
+        calibrated=true
+      }
+      aim(pose,dt,frame.session)
+      const eyes=xr.getCamera().cameras
+      // WebXR replaces each eye's local matrix on every frame.
+      if(eyes.length===2 && cfg.stereo!==100){
+        for(const i of [12,13,14]){
+          const [a,b]=eyes.map(e=>e.matrix.elements[i])
+          const shift=(b-a)*(1-cfg.stereo/100)/2
+          eyes[0].matrix.elements[i]+=shift
+          eyes[1].matrix.elements[i]-=shift
+        }
+      }
+      const hands={}
+      if(pose && frame.session.visibilityState==='visible'){
+        for(const src of frame.session.inputSources)
+          if(src.hand) hands[src.handedness]=sample(src.hand,frame,space)
+      }
+      input=drive(hands.left,hands.right,input,dt,cfg)
+      elapsed+=dt
+      if(!input.grip) rearmed=true
+      held=input.grip ? held+dt : 0
+      if(held>=.5 && (tutorial || (race.phase==='done' && rearmed))){
+        tutorial=false
+        rearmed=false
+        start()
+      }
+      if(race.phase!=='done') rearmed=false
+      draw(hands,dt)
+    }
+    enter.onclick=async()=>{
+      enter.disabled=true
+      let session
+      try {
+        unlock()
+        session=await navigator.xr.requestSession('immersive-vr',{requiredFeatures:['local','hand-tracking']})
+        xr.enabled=true
+        xr.setReferenceSpaceType('local')
+        xr.setFramebufferScaleFactor(cfg.resolution/100)
+        reset()
+        elapsed=held=dwell=0
+        exiting=false
+        tutorial=true
+        calibrated=false
+        input=drive(null,null,{},0,cfg)
+        if(!animateWheel){
+          animateWheel=cockpit(api)
+          rig.add(animateWheel(0,0,.2,-.25))
+        }
+        scene.add(rig)
+        renderer.shadowMap.enabled=false
+        surface.material.uniforms.shine.value=0
+        active=true
+        session.addEventListener('end',()=>{
+          active=false
+          scene.remove(rig)
+          renderer.shadowMap.enabled=true
+          surface.material.uniforms.shine.value=1
+          xr.enabled=false
+          requestAnimationFrame(()=>window.dispatchEvent(new Event('resize')))
+          if(['count','running'].includes(race.phase)) pause()
+          else if(race.phase==='ready') resume()
+        },{once:true})
+        xr.setFoveation(.45)
+        await xr.setSession(session)
+        dialog.close()
+      } catch(error) {
+        await session?.end().catch(()=>{})
+        status.textContent='无法进入全空间，请检查沉浸与手部追踪授权。'+error.name
+      } finally {enter.disabled=false}
+    }
+    return {
+      get active(){return active},
+      get input(){return active?input:null},
+      update,
+      view(chase){
+        if(!active)return chase
+        sight.position.copy(chase.position)
+        sight.rotation.y=chase.rotation.y+heading
+        return sight
+      },
+      camera(chase){
+        if(!active)return chase
+        rig.position.copy(chase.position)
+        rig.rotation.set(0,chase.rotation.y,0)
+        return camera
+      }
+    }
+  }
+})()
