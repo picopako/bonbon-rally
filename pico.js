@@ -56,9 +56,79 @@
     if(!drift && Math.abs(target)<.1) neutral+=(mid-neutral)*(1-Math.exp(-dt*2))
     return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle,neutral,drift}
   }
+  // Compare frame intervals with the headset refresh period. Ignore pauses and
+  // allow several stable seconds before increasing the render area again.
+  function frameBudget(){
+    let scale=1, stable=0, total=0, missed=0, frames=0
+    return (dt,hz)=>{
+      if(dt<=0 || dt>.1)return scale
+      total+=dt
+      frames++
+      if(dt>1.45/(hz||60))missed++
+      if(total>=1){
+        if(missed/frames>.1){
+          scale=Math.max(.8,scale-.05)
+          stable=0
+        }else if(missed/frames<.025){
+          if(++stable>=5){
+            scale=Math.min(1,scale+.05)
+            stable=0
+          }
+        }else stable=0
+        total=missed=frames=0
+      }
+      return scale
+    }
+  }
   if (typeof window === 'undefined') {
-    module.exports = {drive,sample,defaults}
+    module.exports = {drive,sample,defaults,frameBudget}
     return
+  }
+
+  // Sample the original curves less densely in VR. Preserve profile rows
+  // (icing, stripes) and the tunnel's color indices.
+  window.compactScenery = (build,name) => {
+    const {patch,lathe,ellipsoid,rod,cord}=build
+    build.patch=(u,v,point,...flags)=>{
+      const columns=u>=12?Math.ceil(u*.55):u
+      const rows=v>=20 && name!=='tunnel'?Math.ceil(v*.5):v
+      patch(columns,rows,point,...flags)
+    }
+    build.lathe=(n,...args)=>lathe(Math.max(7,Math.ceil(n*.56)),...args)
+    build.ellipsoid=(center,x,y,z,color,u=10,v=6,angle)=>{
+      if(Math.max(x,y,z)<.08)return
+      ellipsoid(center,x,y,z,color,Math.max(5,Math.ceil(u*.62)),Math.max(3,Math.ceil(v*.6)),angle)
+    }
+    build.rod=(a,b,r,color)=>rod(a,b,r,color,3)
+    build.cord=(points,r,color,steps=12)=>cord(points,r,color,Math.max(4,Math.ceil(steps*.55)),3)
+  }
+
+  function prepareScenery({scene,makeProps,makeCastle,Lambert,Sphere,roadShadow}){
+    const props=makeProps(true)
+    const castle=makeCastle(true)
+    const lit=new Lambert({vertexColors:true})
+    const swaps=[]
+    scene.traverse(obj=>{
+      if(!obj.isMesh)return
+      let geometry
+      if(obj.userData.prop){
+        geometry=props[obj.userData.prop].children[0].geometry
+      }else if(obj.parent.name===castle.name){
+        geometry=castle.children[obj.parent.children.indexOf(obj)].geometry
+      }else if(obj.userData.scenery && obj.geometry.type==='SphereGeometry'){
+        const p=obj.geometry.parameters
+        geometry=new Sphere(p.radius,9,6,p.phiStart,p.phiLength,p.thetaStart,p.thetaLength)
+      }else return
+      const original=obj.geometry, material=obj.material
+      swaps.push(enabled=>{
+        obj.geometry=enabled?geometry:original
+        obj.material=enabled && material.isMeshStandardMaterial && material.vertexColors?lit:material
+      })
+    })
+    return enabled=>{
+      roadShadow.visible=!enabled
+      for(const swap of swaps)swap(enabled)
+    }
   }
 
   // Batch the solid parts by finish so trim and stitches share draw calls.
@@ -67,9 +137,9 @@
     function parts(parent,material){
       const b=batch(parent,material)
       return {
-        ball:(color,x,y,z,w,h,d,angle=0)=>b.part(new Sphere(1,20,12).scale(w,h,d),color,x,y,z,0,0,angle),
-        bar:(color,x,y,z,w,h,d,angle=0)=>b.part(new Box(w,h,d,3,Math.min(w,h,d)*.45),color,x,y,z,0,0,angle),
-        rim:(color,r,t,z,angle=0,length=Math.PI*2)=>b.part(new Ring(r,t,16,Math.ceil(112*length/(Math.PI*2)),length),color,0,0,z,0,0,angle-length/2),
+        ball:(color,x,y,z,w,h,d,angle=0)=>b.part(new Sphere(1,w<.04?6:14,w<.04?4:9).scale(w,h,d),color,x,y,z,0,0,angle),
+        bar:(color,x,y,z,w,h,d,angle=0)=>b.part(new Box(w,h,d,2,Math.min(w,h,d)*.45),color,x,y,z,0,0,angle),
+        rim:(color,r,t,z,angle=0,length=Math.PI*2)=>b.part(new Ring(r,t,10,Math.ceil(84*length/(Math.PI*2)),length),color,0,0,z,0,0,angle-length/2),
         finish:b.finish
       }
     }
@@ -176,6 +246,7 @@
     <p>坐稳，面向正前方。双拳水平握住方向盘，左手低左转，右手低右转。默认握拳全油门，松开任一手刹车。转弯时双拳一起上提或下压可漂移，回到原高度结束。</p>
     <section></section>
     <small>视差 100% 使用头显原生眼距。渲染尺寸按推荐宽高缩放。握拳难触发时可调低阈值。转头对准右上角退出按钮，保持 1.5 秒可返回设置。</small>
+    <p id="lastRaceStats"></p>
     <p role="status"></p>
     <footer><button>返回</button><button>恢复默认</button><button id="enterVR">全空间新比赛</button></footer>`
     document.body.append(dialog)
@@ -250,7 +321,8 @@
     ctx.scale(1.5,1.5)
     ctx.translate(-96,0)
     board.renderOrder=10000
-    let animateWheel,wheel
+    let animateWheel,wheel,setScenery
+    let lastYaw, lastX, lastZ
     const sight=new Camera(104,1.3,.06,610)
     sight.userData.xr=true
     rig.add(board)
@@ -418,7 +490,7 @@
     origin.add(viewer)
     viewer.add(cursor)
     rig.add(exitButton)
-    const direction=viewer.position.clone()
+    const direction=viewer.position.clone(), head=viewer.position.clone()
     let heading=0,dwell=0,progress=-1,exiting=false
     function aim(pose,dt,session){
       if(!pose || session.visibilityState!=='visible'){
@@ -429,7 +501,7 @@
       viewer.quaternion.copy(pose.transform.orientation)
       direction.set(0,0,-1).applyQuaternion(viewer.quaternion).applyQuaternion(origin.quaternion)
       heading=Math.atan2(-direction.x,-direction.z)
-      const head=viewer.position.clone().applyQuaternion(origin.quaternion).add(origin.position)
+      head.copy(viewer.position).applyQuaternion(origin.quaternion).add(origin.position)
         .sub(exitButton.position).applyQuaternion(inverse)
       direction.applyQuaternion(inverse)
       const distance=(.012-head.z)/direction.z
@@ -481,6 +553,44 @@
       face.material.map.needsUpdate=true
     }
     let rearmed=false
+    // Keep only aggregate timings in memory. Exclude tutorials and system overlays.
+    const histogram=new Uint32Array(501)
+    let samples,totalMs,lastFrame
+    function showStats(){
+      if(samples<60)return
+      let count=0,p95=0
+      while(p95<histogram.length-1 && (count+=histogram[p95])<samples*.95)p95++
+      dialog.querySelector('#lastRaceStats').textContent=
+        `上次全空间比赛平均 ${(1000*samples/totalMs).toFixed(1)} FPS，95% 的帧间隔在 ${p95===500?'500+':p95} 毫秒内。`
+    }
+    let budget,previousTime,viewportScale=1
+    function beforeViews(time,session,views){
+      if(session.visibilityState!=='visible'){
+        previousTime=lastFrame=undefined
+        return
+      }
+      if(!tutorial && race.phase==='running' && !race.paused){
+        const now=performance.now()
+        if(lastFrame!==undefined){
+          const ms=now-lastFrame
+          histogram[Math.min(Math.ceil(ms),500)]++
+          samples++
+          totalMs+=ms
+        }
+        lastFrame=now
+      }else lastFrame=undefined
+      if(previousTime!==undefined){
+        const next=budget((time-previousTime)/1000,session.frameRate)
+        if(next!==viewportScale){
+          viewportScale=next
+          xr.setFoveation(.7+(1-next))
+        }
+      }
+      previousTime=time
+      if(views[0]?.requestViewportScale){
+        for(const view of views)view.requestViewportScale(viewportScale)
+      }
+    }
     function update(frame,dt) {
       const space=xr.getReferenceSpace()
       const pose=frame.getViewerPose(space)
@@ -497,7 +607,7 @@
       // WebXR replaces each eye's local matrix on every frame.
       if(eyes.length===2 && cfg.stereo!==100){
         for(const i of [12,13,14]){
-          const [a,b]=eyes.map(e=>e.matrix.elements[i])
+          const a=eyes[0].matrix.elements[i],b=eyes[1].matrix.elements[i]
           const shift=(b-a)*(1-cfg.stereo/100)/2
           eyes[0].matrix.elements[i]+=shift
           eyes[1].matrix.elements[i]-=shift
@@ -540,24 +650,35 @@
         xr.setReferenceSpaceType('local')
         xr.setFramebufferScaleFactor(cfg.resolution/100)
         if(!keep)reset()
+        histogram.fill(0)
+        samples=totalMs=0
+        lastFrame=undefined
+        budget=frameBudget()
+        previousTime=undefined
+        viewportScale=1
         elapsed=held=dwell=0
         exiting=false
         tutorial=true
         calibrated=false
+        lastYaw=undefined
         input=drive(null,null,{},0,cfg)
         if(!animateWheel){
           animateWheel=cockpit(api)
           wheel=animateWheel(0,0,.2,-.25)
           rig.add(wheel)
         }
+        setScenery??=prepareScenery(api)
+        setScenery(true)
         scene.add(rig)
         renderer.shadowMap.enabled=false
         surface.material.uniforms.shine.value=0
         active=true
         session.addEventListener('end',()=>{
+          showStats()
           active=false
           continuing=false
           scene.remove(rig)
+          setScenery(false)
           renderer.shadowMap.enabled=true
           surface.material.uniforms.shine.value=1
           xr.enabled=false
@@ -565,7 +686,7 @@
           if(['count','running'].includes(race.phase)) pause()
           else if(race.phase==='ready') resume()
         },{once:true})
-        xr.setFoveation(.45)
+        xr.setFoveation(.7)
         await xr.setSession(session)
         dialog.close()
       } catch(error) {
@@ -580,6 +701,7 @@
       } finally {pending=false;enter.disabled=!supported}
     }
     return {
+      beforeViews,
       begin:()=>enterSpace(true),
       get waiting(){return continuing},
       get active(){return active},
@@ -587,8 +709,17 @@
       update,
       view(chase){
         if(!active)return chase
-        sight.position.copy(chase.position)
-        sight.rotation.y=chase.rotation.y+heading
+        // Static scenery only. The wide culling frustum already includes a margin.
+        const yaw=chase.rotation.y+heading
+        sight.userData.reuse=lastYaw!==undefined && Math.abs(lastYaw-yaw)<.025 &&
+          Math.hypot(chase.position.x-lastX,chase.position.z-lastZ)<1.5
+        if(!sight.userData.reuse){
+          lastYaw=yaw
+          lastX=chase.position.x
+          lastZ=chase.position.z
+          sight.position.copy(chase.position)
+          sight.rotation.y=yaw
+        }
         return sight
       },
       camera(chase){

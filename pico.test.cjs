@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const {test} = require('node:test')
-const {sample,drive,defaults} = require('./pico.js')
+const {sample,drive,defaults,frameBudget} = require('./pico.js')
 
 const fist = (x,y=0,curl=1) => ({point:{x,y,z:0},curl})
 const wheel = (left,right,prev={steer:0},cfg=defaults) => drive(left,right,prev,.016,cfg)
@@ -55,4 +55,17 @@ test('brief occlusion holds steering but a visible open hand always brakes',()=>
   assert.ok(drive(null,fist(.2),gap,.06,defaults).brake)
   assert.ok(drive(null,fist(.2,0,.2),gap,.01,defaults).brake)
   assert.ok(drive(null,null,held,.01,{...defaults,grace:0}).brake)
+})
+
+test('render scale adapts to sustained misses, not isolated stalls',()=>{
+  const step=frameBudget()
+  assert.equal(step(.4,90),1)
+  for(let i=0;i<50;i++)step(1/45,90)
+  assert.equal(step(0,90),.95)
+  for(let i=0;i<300;i++)step(1/45,90)
+  assert.equal(step(0,90),.8)
+  for(let i=0;i<360;i++)step(1/90,90)
+  assert.equal(step(0,90),.8)
+  for(let i=0;i<2200;i++)step(1/90,90)
+  assert.equal(step(0,90),1)
 })
