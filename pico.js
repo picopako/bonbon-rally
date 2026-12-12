@@ -56,9 +56,77 @@
     if(!drift && Math.abs(target)<.1) neutral+=(mid-neutral)*(1-Math.exp(-dt*2))
     return {grip:true,brake:false,steer:prev.steer+(target-prev.steer)*blend,throttle,neutral,drift}
   }
+  const presets={
+    quality:{title:'画质优先',near:52,range:1.25,foveation:.35,minScale:.95,help:'更远处保留原模型，优先保持清晰度。'},
+    balanced:{title:'均衡',near:24,range:1,foveation:.7,minScale:.8,help:'保留近景细节，远景使用简化模型。'},
+    performance:{title:'性能优先',near:10,range:.72,foveation:.85,minScale:.75,help:'更早简化远景，缩短装饰物绘制距离。'}
+  }
+  defaults.preset='balanced'
+
+  // Use a wider exit radius to avoid flicker near a detail boundary.
+  function nearDetail(distanceSq,radius,wasNear,profile){
+    const limit=(profile.near+radius)*(wasNear?1.15:1)
+    return distanceSq<=limit*limit
+  }
+
+  function writeInstance(mesh,matrices,colors,id){
+    const index=mesh.count++
+    const out=mesh.instanceMatrix.array
+    for(let k=0;k<16;k++)out[index*16+k]=matrices[id*16+k]
+    if(colors){
+      const rgb=mesh.instanceColor.array
+      for(let k=0;k<3;k++)rgb[index*3+k]=colors[id*3+k]
+    }
+  }
+
+  function upload(mesh){
+    if(!mesh.count)return
+    for(const attribute of [mesh.instanceMatrix,mesh.instanceColor]){
+      if(!attribute)continue
+      attribute.clearUpdateRanges()
+      attribute.addUpdateRange(0,mesh.count*attribute.itemSize)
+      attribute.needsUpdate=true
+    }
+  }
+
+  // Each instance goes into exactly one draw batch. Source arrays stay immutable.
+  function cullScenery(batches,camera){
+    if(camera.userData.reuse)return
+    const lod=camera.userData.lod
+    const sin=-Math.sin(camera.rotation.y),cos=-Math.cos(camera.rotation.y)
+    const slope=Math.tan(camera.fov*Math.PI/360)*camera.aspect*1.13
+    for(const {obj,matrices,colors,radii} of batches){
+      const split=lod?.batches.get(obj)
+      obj.count=0
+      // Small groups (e.g. balloons) were drawn in full on desktop.
+      if(!lod && radii.length<10){
+        for(let id=0;id<radii.length;id++)writeInstance(obj,matrices,colors,id)
+        upload(obj)
+        continue
+      }
+      if(split)split.far.count=0
+      for(let id=0;id<radii.length;id++){
+        const x=matrices[id*16+12]-camera.position.x
+        const z=matrices[id*16+14]-camera.position.z
+        const depth=x*sin+z*cos, r=radii[id]
+        const end=lod?lod.profile.range*Math.min(205,74+r*8):Math.min(340,125+r*12)
+        if(depth < -r || depth>end || Math.abs(x*cos-z*sin)>depth*slope+r*(1+slope))continue
+        let target=obj
+        if(split){
+          const near=nearDetail(x*x+z*z,r,split.near[id],lod.profile)
+          split.near[id]=Number(near)
+          if(!near)target=split.far
+        }
+        writeInstance(target,matrices,colors,id)
+      }
+      upload(obj)
+      if(split)upload(split.far)
+    }
+  }
+
   // Compare frame intervals with the headset refresh period. Ignore pauses and
   // allow several stable seconds before increasing the render area again.
-  function frameBudget(){
+  function frameBudget(profile=presets.balanced){
     let scale=1, stable=0, total=0, missed=0, frames=0
     return (dt,hz)=>{
       if(dt<=0 || dt>.1)return scale
@@ -67,7 +135,7 @@
       if(dt>1.45/(hz||60))missed++
       if(total>=1){
         if(missed/frames>.1){
-          scale=Math.max(.8,scale-.05)
+          scale=Math.max(profile.minScale,scale-.05)
           stable=0
         }else if(missed/frames<.025){
           if(++stable>=5){
@@ -81,9 +149,11 @@
     }
   }
   if (typeof window === 'undefined') {
-    module.exports = {drive,sample,defaults,frameBudget}
+    module.exports = {drive,sample,defaults,frameBudget,presets,nearDetail,cullScenery}
     return
   }
+
+  window.cullScenery=cullScenery
 
   // Sample the original curves less densely in VR. Preserve profile rows
   // (icing, stripes) and the tunnel's color indices.
@@ -107,27 +177,54 @@
     const props=makeProps(true)
     const castle=makeCastle(true)
     const lit=new Lambert({vertexColors:true})
-    const swaps=[]
+    const batches=new Map(),castles=[]
     scene.traverse(obj=>{
-      if(!obj.isMesh)return
+      if(obj.name===castle.name){
+        castles.push({root:obj,original:obj.children.map(m=>[m.geometry,m.material]),near:true})
+        return
+      }
+      if(!obj.isInstancedMesh || !obj.userData.scenery)return
       let geometry
       if(obj.userData.prop){
         geometry=props[obj.userData.prop].children[0].geometry
-      }else if(obj.parent.name===castle.name){
-        geometry=castle.children[obj.parent.children.indexOf(obj)].geometry
-      }else if(obj.userData.scenery && obj.geometry.type==='SphereGeometry'){
+      }else if(obj.geometry.type==='SphereGeometry'){
         const p=obj.geometry.parameters
         geometry=new Sphere(p.radius,9,6,p.phiStart,p.phiLength,p.thetaStart,p.thetaLength)
       }else return
-      const original=obj.geometry, material=obj.material
-      swaps.push(enabled=>{
-        obj.geometry=enabled?geometry:original
-        obj.material=enabled && material.isMeshStandardMaterial && material.vertexColors?lit:material
-      })
+      const far=obj.clone()
+      far.geometry=geometry
+      if(obj.material.isMeshStandardMaterial && obj.material.vertexColors)far.material=lit
+      far.count=0
+      far.frustumCulled=false
+      batches.set(obj,{far,near:new Uint8Array(obj.instanceMatrix.count)})
     })
-    return enabled=>{
-      roadShadow.visible=!enabled
-      for(const swap of swaps)swap(enabled)
+    for(const {far} of batches.values())scene.add(far)
+    function castleDetail(item,near){
+      if(item.near===near)return
+      item.near=near
+      item.root.children.forEach((mesh,i)=>{
+        mesh.geometry=near?item.original[i][0]:castle.children[i].geometry
+        mesh.material=near?item.original[i][1]:lit
+      })
+    }
+    return {
+      batches,
+      enable(profile){
+        this.profile=profile
+        roadShadow.visible=!profile
+        for(const {far,near} of batches.values()){
+          near.fill(0)
+          far.visible=!!profile
+          far.count=0
+        }
+        if(!profile)for(const item of castles)castleDetail(item,true)
+      },
+      update(position){
+        for(const item of castles){
+          const root=item.root
+          castleDetail(item,nearDetail(root.position.distanceToSquared(position),32*root.scale.x,item.near,this.profile))
+        }
+      }
     }
   }
 
@@ -222,6 +319,7 @@
     try {
       const saved = JSON.parse(localStorage.getItem(storage))
       cfg.variable=saved?.variable===true
+      if(Object.hasOwn(presets,saved?.preset))cfg.preset=saved.preset
       for(const [key,,,min,max] of fields)
         if(Number.isFinite(saved?.[key]) && saved[key]>=min && saved[key]<=max) cfg[key]=saved[key]
     } catch {}
@@ -235,7 +333,11 @@
       #picoSetup label{display:grid;grid-template-columns:7em 1fr 4em;gap:10px;align-items:center;margin:10px 0}
       #picoSetup input{width:100%;margin:0;accent-color:#39dfc0;touch-action:pan-y}
       #picoSetup output{text-align:right;color:#60f6d6}
-      #picoSetup footer{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+      #picoSetup .modes{display:flex;gap:6px;background:#1e102a;padding:5px;border-radius:24px}
+      #picoSetup .modes button{flex:1;background:transparent;color:#ffe6ee;padding:10px 2px}
+      #picoSetup .modes button[aria-pressed=true]{background:#59eed0;color:#24132e}
+      #picoSetup .modeHelp{margin:6px 0 12px;color:#a6f8e9}
+      #picoSetup footer{display:flex;gap:8px;flex-wrap:wrap;position:sticky;bottom:-22px;background:#301738;padding:12px 0 18px}
       #picoSetup button{font:700 16px system-ui;padding:10px 16px;border:0;border-radius:24px;color:#301738;background:#fff4df}
       #picoSetup #enterVR{flex:1;background:#ffdb5b}
       #picoSetup small{display:block;color:#fcbcd3}
@@ -269,7 +371,22 @@
     back.onclick=()=>dialog.close()
     function controls(){
       const section=dialog.querySelector('section')
-      section.replaceChildren()
+      section.innerHTML='<div class="modes" role="group" aria-label="全空间画质"></div><small class="modeHelp"></small>'
+      const modes=section.querySelector('.modes')
+      const help=section.querySelector('.modeHelp')
+      for(const [id,profile] of Object.entries(presets)){
+        const button=document.createElement('button')
+        button.textContent=profile.title
+        button.setAttribute('aria-pressed',String(cfg.preset===id))
+        if(cfg.preset===id)help.textContent=profile.help
+        button.onclick=()=>{
+          cfg.preset=id
+          for(const option of modes.children)option.setAttribute('aria-pressed',String(button===option))
+          help.textContent=profile.help
+          save()
+        }
+        modes.append(button)
+      }
       for(const [key,title,unit,min,max,step] of fields){
         if(key==='span'){
           const toggle=document.createElement('label')
@@ -321,10 +438,9 @@
     ctx.scale(1.5,1.5)
     ctx.translate(-96,0)
     board.renderOrder=10000
-    let animateWheel,wheel,setScenery
+    let animateWheel,wheel,scenery,profile
     let lastYaw, lastX, lastZ
     const sight=new Camera(104,1.3,.06,610)
-    sight.userData.xr=true
     rig.add(board)
     const origin=new Group()
     rig.add(origin)
@@ -561,7 +677,7 @@
       let count=0,p95=0
       while(p95<histogram.length-1 && (count+=histogram[p95])<samples*.95)p95++
       dialog.querySelector('#lastRaceStats').textContent=
-        `上次全空间比赛平均 ${(1000*samples/totalMs).toFixed(1)} FPS，95% 的帧间隔在 ${p95===500?'500+':p95} 毫秒内。`
+        `上次比赛（${profile.title}）平均 ${(1000*samples/totalMs).toFixed(1)} FPS，95% 的帧间隔在 ${p95===500?'500+':p95} 毫秒内。`
     }
     let budget,previousTime,viewportScale=1
     function beforeViews(time,session,views){
@@ -583,7 +699,7 @@
         const next=budget((time-previousTime)/1000,session.frameRate)
         if(next!==viewportScale){
           viewportScale=next
-          xr.setFoveation(.7+(1-next))
+          xr.setFoveation(Math.min(1,profile.foveation+1-next))
         }
       }
       previousTime=time
@@ -653,7 +769,8 @@
         histogram.fill(0)
         samples=totalMs=0
         lastFrame=undefined
-        budget=frameBudget()
+        profile=presets[cfg.preset]
+        budget=frameBudget(profile)
         previousTime=undefined
         viewportScale=1
         elapsed=held=dwell=0
@@ -667,8 +784,9 @@
           wheel=animateWheel(0,0,.2,-.25)
           rig.add(wheel)
         }
-        setScenery??=prepareScenery(api)
-        setScenery(true)
+        scenery??=prepareScenery(api)
+        scenery.enable(profile)
+        sight.userData.lod=scenery
         scene.add(rig)
         renderer.shadowMap.enabled=false
         surface.material.uniforms.shine.value=0
@@ -678,7 +796,7 @@
           active=false
           continuing=false
           scene.remove(rig)
-          setScenery(false)
+          scenery.enable(null)
           renderer.shadowMap.enabled=true
           surface.material.uniforms.shine.value=1
           xr.enabled=false
@@ -686,7 +804,7 @@
           if(['count','running'].includes(race.phase)) pause()
           else if(race.phase==='ready') resume()
         },{once:true})
-        xr.setFoveation(.7)
+        xr.setFoveation(profile.foveation)
         await xr.setSession(session)
         dialog.close()
       } catch(error) {
@@ -719,6 +837,7 @@
           lastZ=chase.position.z
           sight.position.copy(chase.position)
           sight.rotation.y=yaw
+          scenery.update(chase.position)
         }
         return sight
       },

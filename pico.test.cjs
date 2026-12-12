@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict')
 const {test} = require('node:test')
-const {sample,drive,defaults,frameBudget} = require('./pico.js')
+const {sample,drive,defaults,frameBudget,presets,nearDetail,cullScenery} = require('./pico.js')
 
 const fist = (x,y=0,curl=1) => ({point:{x,y,z:0},curl})
 const wheel = (left,right,prev={steer:0},cfg=defaults) => drive(left,right,prev,.016,cfg)
@@ -68,4 +68,46 @@ test('render scale adapts to sustained misses, not isolated stalls',()=>{
   assert.equal(step(0,90),.8)
   for(let i=0;i<2200;i++)step(1/90,90)
   assert.equal(step(0,90),1)
+})
+
+test('presets preserve close detail and have separate dynamic scale floors',()=>{
+  assert.equal(defaults.preset,'balanced')
+  for(const profile of Object.values(presets)){
+    assert.ok(nearDetail(9**2,1,false,profile))
+    assert.equal(nearDetail(80**2,1,true,profile),false)
+    const budget=frameBudget(profile)
+    for(let i=0;i<500;i++)budget(1/45,90)
+    assert.equal(budget(0,90),profile.minScale)
+  }
+  assert.equal(nearDetail(40**2,2,false,presets.quality),true)
+  assert.equal(nearDetail(40**2,2,false,presets.balanced),false)
+})
+
+test('a mixed batch retains colors, switches once per crossing and restores on exit',()=>{
+  const attribute=itemSize=>({itemSize,array:new Float32Array(3*itemSize),clearUpdateRanges(){},addUpdateRange(){}})
+  const mesh=()=>({count:0,instanceMatrix:attribute(16),instanceColor:attribute(3)})
+  const obj=mesh(),far=mesh(),matrices=new Float32Array(48)
+  const colors=new Float32Array([1,0,0,0,1,0,0,0,1])
+  matrices[14]=-10
+  matrices[30]=-30
+  matrices[46]=40
+  const batches=[{obj,colors,matrices,radii:[1,1,1]}]
+  const lod={profile:presets.balanced,batches:new Map([[obj,{far,near:new Uint8Array(3)}]])}
+  const camera={position:{x:0,z:0},rotation:{y:0},userData:{lod},fov:100,aspect:1}
+  const check=(z,nearCount,farCount)=>{
+    camera.position.z=z
+    cullScenery(batches,camera)
+    assert.deepEqual([obj.count,far.count],[nearCount,farCount])
+  }
+  check(0,1,1)
+  assert.equal(far.instanceMatrix.array[14],-30)
+  assert.equal(far.instanceColor.array[1],1)
+  check(-6,2,0)
+  check(-4,2,0)
+  check(0,1,1)
+  camera.userData.lod=null
+  cullScenery(batches,camera)
+  assert.equal(obj.count,3)
+  assert.deepEqual(obj.instanceColor.array,colors)
+  assert.deepEqual(obj.instanceMatrix.array,matrices)
 })
